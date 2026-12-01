@@ -36,8 +36,8 @@ class UserPermedAssetRetrieveApi(SelfOrPKUserMixin, RetrieveAPIView):
             asset_id = self.kwargs.get('pk')
             util = PermAssetDetailUtil(self.user, asset_id)
             asset = util.asset
-            asset.permed_accounts = util.get_permed_accounts_for_user()
-            asset.permed_protocols = util.get_permed_protocols_for_user()
+            asset.permed_accounts = util.get_display_permed_accounts_for_user()
+            asset.permed_protocols = util.get_display_permed_protocols_for_user()
             return asset
 
 

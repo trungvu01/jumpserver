@@ -27,5 +27,5 @@ class UserPermedAssetAccountsApi(SelfOrPKUserMixin, ListAPIView):
         return asset
 
     def get_queryset(self):
-        accounts = PermAssetDetailUtil(self.user, self.asset).get_permed_accounts_for_user()
+        accounts = PermAssetDetailUtil(self.user, self.asset).get_display_permed_accounts_for_user()
         return accounts

@@ -236,6 +236,10 @@ class AssetPermissionSerializer(ResourceLabelsMixin, BulkOrgResourceModelSeriali
             "assets_display": validated_data.pop("assets_display", ""),
             "nodes_display": validated_data.pop("nodes_display", ""),
         }
+        request = self.context.get('request')
+        actor = getattr(request, 'user', None)
+        if actor and actor.is_authenticated and not actor.is_service_account:
+            validated_data['creator_user_id'] = actor.pk
         instance = super().create(validated_data)
         self.perform_display_create(instance, **display)
         return instance

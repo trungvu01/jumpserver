@@ -320,10 +320,58 @@ class PermAssetDetailUtil:
         """ 获取授权给用户某个资产的账号 """
         from tickets.plugins.file_transfer.permissions import add_transfer_actions
         perms = list(self.user_asset_perms)
+        base_perms = perms
         if protocol:
-            perms = [perm for perm in perms if 'all' in perm.protocols or protocol in perm.protocols]
-        permed_accounts = self.get_permed_accounts_from_perms(perms, self.user, self.asset)
-        return add_transfer_actions(self.user, self.asset, permed_accounts, perms, protocol)
+            base_perms = [perm for perm in perms if 'all' in perm.protocols or protocol in perm.protocols]
+        # Native file-transfer tickets must not acquire broader eligibility
+        # merely because a separate elevation request was approved.
+        permed_accounts = self.get_permed_accounts_from_perms(base_perms, self.user, self.asset)
+        permed_accounts = add_transfer_actions(self.user, self.asset, permed_accounts, base_perms, protocol)
+        if not protocol:
+            return permed_accounts
+        from .asset_elevation_grant import valid_grants_for_user_asset
+        with tmp_to_org(self.asset.org_id):
+            grants = list(valid_grants_for_user_asset(
+                self.user, self.asset, self.user_asset_perms, protocol=protocol,
+            ))
+        if not grants:
+            return permed_accounts
+        # Reuse native account/alias and exclusion handling. Do not hand
+        # elevation permissions back to the separate file-transfer workflow.
+        combined = self.get_permed_accounts_from_perms([*base_perms, *grants], self.user, self.asset)
+        from .asset_elevation_grant import merge_elevation_accounts
+        from perms.models.asset_access_request import AssetAccessRequest
+        records = AssetAccessRequest.objects.filter(
+            org_id=self.asset.org_id, requester_id=self.user.pk, asset_id=self.asset.pk,
+            protocol=protocol, status=AssetAccessRequest.Status.APPROVED,
+            revoked_at__isnull=True, granted_authorization_id__in=[grant.pk for grant in grants],
+        )
+        return merge_elevation_accounts(permed_accounts, combined, grants, records, self.asset.pk)
+
+    def get_display_permed_accounts_for_user(self):
+        """Aggregated display only; NEVER use for connection authorization."""
+        accounts = {account.pk: account for account in self.get_permed_accounts_for_user()}
+        for protocol in self.asset.protocols.values_list('name', flat=True):
+            for account in self.get_permed_accounts_for_user(protocol=protocol):
+                current = accounts.get(account.pk)
+                if current is None:
+                    accounts[account.pk] = account
+                else:
+                    current.actions |= account.actions
+                    current.date_expired = max(current.date_expired, account.date_expired)
+        return sorted(accounts.values(), key=lambda account: (account.username.startswith('@'), account.username))
+
+    def get_display_permed_protocols_for_user(self):
+        """Protocol choices for Workbench; final connection still revalidates."""
+        from .asset_elevation_grant import valid_grants_for_user_asset
+        with tmp_to_org(self.asset.org_id):
+            grants = valid_grants_for_user_asset(self.user, self.asset, self.user_asset_perms)
+            names = set()
+            for protocols in grants.values_list('protocols', flat=True):
+                names.update(protocols)
+            names.update(self.get_permed_protocols_for_user(only_name=True))
+            qs = self.asset.protocols.all()
+            return qs if 'all' in names else qs.filter(name__in=names)
 
     def get_permed_protocols_for_user(self, only_name=False):
         """ 获取授权给用户某个资产的账号 """

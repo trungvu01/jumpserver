@@ -27,8 +27,12 @@ class AssetPermissionQuerySet(models.QuerySet):
         return self.filter(is_active=True)
 
     def valid(self):
-        return self.active().filter(date_start__lt=timezone.now()) \
-            .filter(date_expired__gt=timezone.now())
+        # Elevation grants are resolved only with a fresh user/asset/source check.
+        # A raw generated permission must never independently establish access.
+        return self.active().filter(
+            elevation_request_id__isnull=True,
+            date_start__lt=timezone.now(), date_expired__gt=timezone.now(),
+        )
 
     def inactive(self):
         return self.filter(is_active=False)
@@ -59,6 +63,14 @@ def default_protocols():
 
 class AssetPermission(LabeledMixin, JMSOrgBaseModel):
     name = models.CharField(max_length=128, verbose_name=_('Name'))
+    creator_user_id = models.UUIDField(
+        null=True, blank=True, editable=False, db_index=True,
+        verbose_name=_('Creator user ID'),
+    )
+    elevation_request_id = models.UUIDField(
+        null=True, blank=True, editable=False, unique=True,
+        verbose_name=_('Elevation request ID'),
+    )
     users = models.ManyToManyField(
         'users.User', related_name='%(class)ss', blank=True, verbose_name=_("User")
     )

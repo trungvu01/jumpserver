@@ -1,0 +1,12 @@
+ARG BASE_IMAGE=pam/core:request-v5-app
+FROM ${BASE_IMAGE}
+# Preserve the existing MP4 toolchain and overlay the complete perms package.
+COPY apps/perms/ /opt/jumpserver/apps/perms/
+COPY apps/rbac/builtin.py apps/rbac/tree.py /opt/jumpserver/apps/rbac/
+RUN rm -f /opt/jumpserver/apps/perms/api/asset_visibility.py \
+    /opt/jumpserver/apps/perms/models/asset_visibility.py \
+    /opt/jumpserver/apps/perms/serializers/asset_visibility.py \
+    /opt/jumpserver/apps/perms/utils/asset_request.py \
+    /opt/jumpserver/apps/perms/utils/asset_approver.py \
+    /opt/jumpserver/apps/perms/utils/asset_visibility.py \
+    && python -m compileall -q /opt/jumpserver/apps/perms

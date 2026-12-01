@@ -128,6 +128,8 @@ class AssetPermissionUtil(object):
         asset_perm_ids = self.get_permissions_for_assets([asset], flat=True)
         perm_ids = set(user_perm_ids) & set(asset_perm_ids)
         perms = self.get_permissions(ids=perm_ids)
+        # Generic consumers (jobs, transfer tickets, batch checks) must not
+        # receive protocol-specific elevation grants as ordinary permissions.
         return perms
 
     def get_permissions_for_user_group_asset(self, user_group, asset):
@@ -154,7 +156,9 @@ class AssetPermissionUtil(object):
         from tickets.models import Ticket
         # These grants only supplement existing access in the connection resolver.
         transfer_tickets = Ticket.objects.filter(type='file_transfer').values('id')
-        perms = AssetPermission.objects.filter(id__in=ids).exclude(from_ticket=True, id__in=transfer_tickets)
+        perms = AssetPermission.objects.filter(
+            id__in=ids, elevation_request_id__isnull=True,
+        ).exclude(from_ticket=True, id__in=transfer_tickets)
         if not with_expired:
             perms = perms.valid()
         return perms.order_by('-date_expired')

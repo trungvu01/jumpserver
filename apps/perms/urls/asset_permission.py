@@ -6,6 +6,7 @@ from rest_framework_bulk.routes import BulkRouter
 from .. import api
 
 router = BulkRouter()
+router.register('asset-catalog', api.AssetCatalogViewSet, 'asset-catalog')
 router.register('asset-permissions', api.AssetPermissionViewSet, 'asset-permission')
 router.register('asset-permissions-users-relations', api.AssetPermissionUserRelationViewSet,
                 'asset-permissions-users-relation')

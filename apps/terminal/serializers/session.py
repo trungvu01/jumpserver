@@ -240,7 +240,14 @@ class SessionSerializer(BulkOrgResourceModelSerializer):
                 validated_data['comment'] = reason if not comment or comment == reason else '{}\n\n{}: {}'.format(
                     reason, _('Comment'), comment,
                 )
-        return super().create(validated_data)
+        instance = super().create(validated_data)
+
+        if token_id and instance.protocol == 'rdp':
+            from accounts.rdp_binding import bind_rdp_session
+
+            bind_rdp_session(instance, token_id)
+
+        return instance
 
     def update(self, instance, validated_data):
         validated_data.pop('token_id', None)

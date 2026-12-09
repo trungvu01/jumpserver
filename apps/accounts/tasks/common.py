@@ -20,6 +20,55 @@ def execute_credential_precheck(execution_id, org_id):
 
 def quickstart_automation_by_snapshot(task_name, tp, task_snapshot=None):
     from accounts.const import AutomationTypes
+
+    if tp != AutomationTypes.change_secret:
+        return _quickstart_automation_by_snapshot(
+            task_name, tp, task_snapshot
+        )
+
+    from accounts.auto_rotation import is_auto_rotation_snapshot
+
+    if not is_auto_rotation_snapshot(task_snapshot):
+        return _quickstart_automation_by_snapshot(
+            task_name, tp, task_snapshot
+        )
+
+    from django.conf import settings
+    from django.core.cache import cache
+    from common.utils import get_logger
+
+    logger = get_logger(__name__)
+    asset_id = str(task_snapshot["assets"][0])
+
+    timeout = int(
+        getattr(settings, "ANSIBLE_AUTOMATION_TOTAL_TIMEOUT", 21600)
+        or 0
+    )
+
+    lock = cache.lock(
+        f"pam-auto-rotation-asset:{asset_id}",
+        expire=max(timeout + 600, 3600) if timeout else 86400,
+        id=str(uuid.uuid4()),
+        auto_renewal=False,
+    )
+
+    if not lock.acquire(blocking=False):
+        logger.info(
+            "PAM auto rotation skipped: asset busy=%s",
+            asset_id,
+        )
+        return None
+
+    try:
+        return _quickstart_automation_by_snapshot(
+            task_name, tp, task_snapshot
+        )
+    finally:
+        lock.release()
+
+
+def _quickstart_automation_by_snapshot(task_name, tp, task_snapshot=None):
+    from accounts.const import AutomationTypes
     from accounts.models import Account, AutomationExecution
     from accounts.models.automations.verify_account import get_target_account_details
 

@@ -45,7 +45,10 @@ def record_connection_token_credential_audit(token, *, result, error=None, reque
 
 
 @transaction.atomic
-def get_connection_token_secret(token, serializer_factory, *, expire_now=True, public_key=''):
+def get_connection_token_secret(
+    token, serializer_factory, *,
+    expire_now=True, public_key='', service_user=None,
+):
     """Return credentials using the shared token validation and consumption rules."""
     # Serialize credential release with cancellation and competing consumers;
     # discard properties cached on the model before the lock was acquired.
@@ -92,6 +95,24 @@ def get_connection_token_secret(token, serializer_factory, *, expire_now=True, p
         result='inspected' if is_false(requested_expire_now) else 'success',
     )
 
-    ConnectionToken.objects.filter(pk=token.pk).update(date_last_used=timezone.now())
+    used_at = timezone.now()
 
-    return serializer.data
+    ConnectionToken.objects.filter(pk=token.pk).update(
+        date_last_used=used_at
+    )
+
+    data = serializer.data
+
+    if token.protocol == 'rdp' and service_user is not None:
+        from accounts.rdp_binding import record_credential_issue
+
+        record_credential_issue(
+            token=token,
+            account=account,
+            data=data,
+            service_user=service_user,
+            used_at=used_at,
+            consumed=not is_false(expire_now),
+        )
+
+    return data

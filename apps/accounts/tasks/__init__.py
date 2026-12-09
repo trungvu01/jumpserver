@@ -8,3 +8,4 @@ from .template import *
 from .verify_account import *
 from .application_events import *
 from .credential_preparation import *
+from .scheduled_rotation import *

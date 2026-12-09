@@ -57,6 +57,8 @@ class AccountViewSet(OrgBulkModelViewSet):
     }
     rbac_perms = {
         'partial_update': ['accounts.change_account'],
+        'auto_rotation': ['accounts.view_account'],
+        'update_auto_rotation': ['accounts.change_account'],
         'su_from_accounts': 'accounts.view_account',
         'clear_secret': 'accounts.change_account',
         'move_to_assets': 'accounts.delete_account',
@@ -65,6 +67,185 @@ class AccountViewSet(OrgBulkModelViewSet):
         'tree_metrics': 'accounts.view_account',
     }
     export_as_zip = True
+
+    @action(
+        methods=['get'],
+        detail=True,
+        url_path='auto-rotation',
+    )
+    def auto_rotation(self, request, *args, **kwargs):
+        from accounts.models import AccountAutoRotationSchedule
+        from accounts.rotation_schedule import (
+            AccountRotationSettingsSerializer,
+        )
+
+        account = self.get_object()
+
+        schedule = AccountAutoRotationSchedule.objects.filter(
+            account_id=account.pk,
+        ).first()
+
+        if schedule is None:
+            schedule = AccountAutoRotationSchedule(
+                account=account,
+                interval_minutes=30,
+            )
+
+        return Response(
+            AccountRotationSettingsSerializer(schedule).data
+        )
+
+    @auto_rotation.mapping.patch
+    def update_auto_rotation(self, request, *args, **kwargs):
+        from django.db import transaction
+        from accounts.models import AccountAutoRotationSchedule
+        from accounts.rotation_schedule import (
+            AccountRotationSettingsSerializer,
+            save_rotation_settings,
+        )
+
+        serializer = AccountRotationSettingsSerializer(
+            data=request.data,
+            partial=True,
+        )
+        serializer.is_valid(raise_exception=True)
+
+        data = serializer.validated_data
+
+        with transaction.atomic():
+            visible_account = self.get_object()
+
+            account = Account.objects.select_for_update().get(
+                pk=visible_account.pk,
+                org_id=visible_account.org_id,
+            )
+
+            schedule = save_rotation_settings(account, data)
+
+        return Response(
+            AccountRotationSettingsSerializer(schedule).data
+        )
+
+    def get_serializer(self, *args, **kwargs):
+        rotation = getattr(self, "_pam_rotation_settings", None)
+
+        if rotation is not None and "data" in kwargs:
+            data = kwargs["data"].copy()
+            data.pop("pam_auto_rotation", None)
+
+            # One UI checkbox controls both the account permission
+            # and the scheduled rotation configuration.
+            data["secret_reset"] = rotation["enabled"]
+            kwargs["data"] = data
+
+        return super().get_serializer(*args, **kwargs)
+
+    def update(self, request, *args, **kwargs):
+        if not self.detail:
+            return super().update(request, *args, **kwargs)
+
+        from accounts.models import AccountAutoRotationSchedule
+        from accounts.rotation_schedule import (
+            AccountRotationSettingsSerializer,
+            save_rotation_settings,
+        )
+
+        rotation = None
+
+        if "pam_auto_rotation" in request.data:
+            settings_serializer = AccountRotationSettingsSerializer(
+                data=request.data["pam_auto_rotation"]
+            )
+            settings_serializer.is_valid(raise_exception=True)
+            rotation = settings_serializer.validated_data
+
+            if "enabled" not in rotation:
+                raise drf_serializers.ValidationError({
+                    "secret_reset": "Rotation enabled is required."
+                })
+
+        with transaction.atomic():
+            visible = self.get_object()
+
+            account = Account.objects.select_for_update().get(
+                pk=visible.pk,
+                org_id=visible.org_id,
+            )
+
+            rotation_busy = AccountAutoRotationSchedule.objects.filter(
+                account_id=account.pk,
+                status__in=("queued", "running"),
+            ).exists()
+
+            enabling_rotation = (
+                rotation is not None
+                and rotation.get("enabled", False)
+            )
+
+            if rotation_busy or enabling_rotation:
+                push_now = drf_serializers.BooleanField().run_validation(
+                    request.data.get("push_now", False)
+                )
+
+                if "secret" in request.data or push_now:
+                    raise drf_serializers.ValidationError({
+                        "secret_reset": (
+                            "Password updates and Push now cannot "
+                            "be combined with an active rotation."
+                        )
+                    })
+
+            self._pam_rotation_settings = rotation
+
+            try:
+                response = super().update(request, *args, **kwargs)
+            finally:
+                self._pam_rotation_settings = None
+
+            if response.status_code >= 400:
+                transaction.set_rollback(True)
+                return response
+
+            account = Account.objects.get(
+                pk=account.pk,
+                org_id=account.org_id,
+            )
+
+            if rotation is not None:
+                if bool(account.secret_reset) != rotation["enabled"]:
+                    raise drf_serializers.ValidationError({
+                        "secret_reset": "Account rotation setting is inconsistent."
+                    })
+
+                try:
+                    save_rotation_settings(account, rotation)
+
+                except drf_serializers.ValidationError as exc:
+                    detail = exc.detail
+
+                    if isinstance(detail, dict):
+                        field_map = {
+                            "enabled": "secret_reset",
+                            "interval_minutes": "pam_rotation_interval",
+                        }
+
+                        detail = {
+                            field_map.get(key, key): value
+                            for key, value in detail.items()
+                        }
+
+                    raise drf_serializers.ValidationError(detail)
+
+            elif not account.secret_reset:
+                # Legacy API callers may disable the existing permission.
+                # Never implicitly enable a new schedule.
+                if AccountAutoRotationSchedule.objects.filter(
+                    account_id=account.pk,
+                    enabled=True,
+                ).exists():
+                    save_rotation_settings(account, {"enabled": False})
+
+            return response
 
     def get_queryset(self):
         queryset = super().get_queryset()

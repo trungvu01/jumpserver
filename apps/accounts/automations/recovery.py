@@ -60,7 +60,12 @@ def finalize_interrupted_execution(
     terminated.
     """
     from accounts.models import (
-        Account, AutomationExecution, ChangeSecretRecord, PushSecretRecord,
+        Account, AccountAutoRotationSchedule,
+        AutomationExecution, ChangeSecretRecord, PushSecretRecord,
+    )
+    from accounts.scheduled_rotation import (
+        reconcile_schedule,
+        scheduled_execution_account_id,
     )
 
     date_finished = timezone.now()
@@ -69,12 +74,42 @@ def finalize_interrupted_execution(
 
     with tmp_to_root_org():
         with transaction.atomic():
+            candidate = AutomationExecution.objects.filter(
+                id=execution_id,
+                status__in=[Status.pending, Status.running],
+            ).first()
+
+            if not candidate:
+                return False
+
+            scheduled_account_id = scheduled_execution_account_id(
+                candidate
+            )
+
+            if scheduled_account_id:
+                Account.objects.select_for_update().filter(
+                    pk=scheduled_account_id,
+                    org_id=candidate.org_id,
+                ).first()
+
+                AccountAutoRotationSchedule.objects.select_for_update().filter(
+                    account_id=scheduled_account_id,
+                ).first()
+
             execution = AutomationExecution.objects.select_for_update().filter(
                 id=execution_id,
                 status__in=[Status.pending, Status.running],
             ).first()
             if not execution:
                 return False
+
+            scheduled_claimed = bool(
+                scheduled_account_id
+                and (
+                    execution.status == Status.running
+                    or execution.date_start is not None
+                )
+            )
 
             change_records = ChangeSecretRecord.objects.filter(
                 execution_id=execution_id,
@@ -224,6 +259,16 @@ def finalize_interrupted_execution(
                 'status', 'date_finished', 'duration', 'summary', 'result',
             ])
 
+    if scheduled_account_id:
+        transaction.on_commit(
+            lambda: reconcile_schedule(
+                scheduled_account_id,
+                execution.org_id,
+                expected_execution_id=execution_id,
+            ),
+            robust=True,
+        )
+
     from accounts.credential_rotation.execution import reconcile
     with tmp_to_org(execution.org_id):
         reconcile(execution_id)
@@ -233,6 +278,14 @@ def finalize_interrupted_execution(
     from accounts.utils import account_secret_task_status
     from django.core.cache import cache
     for account_id in account_ids:
+        if scheduled_claimed:
+            logger.warning(
+                "Retaining interrupted scheduled rotation account lock: "
+                "execution=%s account=%s",
+                execution_id, account_id,
+            )
+            continue
+
         try:
             metadata = account_secret_task_status.get(account_id) or {}
             owner = str(metadata.get('execution_id') or '')
@@ -259,7 +312,14 @@ def finalize_interrupted_execution(
                 execution_id, account_id,
             )
     try:
-        _cleanup_interrupted_runtime(execution_id, snapshot)
+        if not scheduled_claimed:
+            _cleanup_interrupted_runtime(execution_id, snapshot)
+        else:
+            logger.warning(
+                "Scheduled rotation runtime retained for review: "
+                "execution=%s",
+                execution_id,
+            )
     except Exception:
         logger.exception(
             'Clean interrupted automation runtime failed: execution=%s',

@@ -1,0 +1,34 @@
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+
+COPY apps/accounts/auto_rotation.py \
+    /opt/jumpserver/apps/accounts/auto_rotation.py
+
+COPY apps/accounts/automations/base/manager.py \
+    /opt/jumpserver/apps/accounts/automations/base/manager.py
+
+COPY apps/accounts/automations/change_secret/manager.py \
+    /opt/jumpserver/apps/accounts/automations/change_secret/manager.py
+
+COPY apps/accounts/automations/change_secret/host/posix/main.yml \
+    /opt/jumpserver/apps/accounts/automations/change_secret/host/posix/main.yml
+
+COPY apps/accounts/automations/change_secret/host/windows/pam_auto_rotation.yml \
+    /opt/jumpserver/apps/accounts/automations/change_secret/host/windows/pam_auto_rotation.yml
+
+COPY apps/accounts/tasks/common.py \
+    /opt/jumpserver/apps/accounts/tasks/common.py
+
+COPY apps/terminal/api/session/session.py \
+    /opt/jumpserver/apps/terminal/api/session/session.py
+
+COPY apps/terminal/session_lifecycle.py \
+    /opt/jumpserver/apps/terminal/session_lifecycle.py
+
+COPY apps/accounts/rdp_binding.py /opt/jumpserver/apps/accounts/rdp_binding.py
+
+COPY apps/authentication/services/connection_token.py /opt/jumpserver/apps/authentication/services/connection_token.py
+
+COPY apps/authentication/api/connection_token.py /opt/jumpserver/apps/authentication/api/connection_token.py
+
+COPY apps/terminal/serializers/session.py /opt/jumpserver/apps/terminal/serializers/session.py

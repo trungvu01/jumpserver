@@ -1,0 +1,14 @@
+ARG BASE_IMAGE=pam/core:auto-rotation-v1.9
+FROM ${BASE_IMAGE}
+
+COPY apps/accounts/rotation_schedule.py \
+     /opt/jumpserver/apps/accounts/rotation_schedule.py
+
+COPY apps/accounts/scheduled_rotation.py \
+     /opt/jumpserver/apps/accounts/scheduled_rotation.py
+
+COPY apps/accounts/tasks/scheduled_rotation.py \
+     /opt/jumpserver/apps/accounts/tasks/scheduled_rotation.py
+
+COPY apps/accounts/api/account/account.py \
+     /opt/jumpserver/apps/accounts/api/account/account.py

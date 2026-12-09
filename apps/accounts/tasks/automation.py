@@ -224,6 +224,7 @@ def _recover_interrupted_account_automation_tasks():
     from accounts.models import AutomationExecution
     from common.const import Status
     from ops.models import CeleryTaskExecution
+    from accounts.scheduled_rotation import scheduled_queue_managed
 
     now = timezone.now()
     active_statuses = [Status.pending, Status.running]
@@ -236,6 +237,7 @@ def _recover_interrupted_account_automation_tasks():
                 type__in=automation_types,
             ).only(
                 'id', 'status', 'date_created', 'date_start', 'snapshot',
+                'type', 'org_id',
             )
         )
 
@@ -260,6 +262,10 @@ def _recover_interrupted_account_automation_tasks():
     # This path does not depend on worker inspection.
     pending_inspection = []
     for execution in executions:
+        if scheduled_queue_managed(execution):
+            _clear_missing_task_marker(execution.id)
+            continue
+
         owner_task_id = owner_task_ids[str(execution.id)]
         celery_execution = celery_executions.get(owner_task_id)
         if celery_execution and (
@@ -380,12 +386,26 @@ def clean_change_secret_and_push_record_period():
         null_related_q = Q(execution__isnull=True) | Q(asset__isnull=True) | Q(account__isnull=True)
         expired_q = Q(date_updated__lt=expired_time)
 
-        from accounts.models import CredentialRotationRecord
+        from accounts.models import (
+            AccountAutoRotationSchedule,
+            CredentialRotationRecord,
+        )
         active_execution_ids = CredentialRotationRecord.objects.filter(
             status='running', date_finished__isnull=True,
             change_execution_id__isnull=False,
         ).values_list('change_execution_id', flat=True)
-        removable_changes = ChangeSecretRecord.objects.exclude(execution_id__in=active_execution_ids)
+        protected_scheduled_ids = (
+            AccountAutoRotationSchedule.objects.filter(
+                status__in=("queued", "running", "needs_review"),
+                execution_id__isnull=False,
+            ).values_list("execution_id", flat=True)
+        )
+
+        removable_changes = (
+            ChangeSecretRecord.objects
+            .exclude(execution_id__in=active_execution_ids)
+            .exclude(execution_id__in=protected_scheduled_ids)
+        )
         removable_changes.filter(null_related_q).delete()
         removable_changes.filter(expired_q).delete()
 

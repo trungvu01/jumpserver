@@ -398,10 +398,79 @@ class SessionViewSet(ReportExportMixin, OrgBulkModelViewSet):
         if not event_class:
             return Response({'msg': f'event_name {event} invalid'}, status=400)
         session = self.get_object()
+
+        if event in (
+            'pam_rdp_logon_confirmed',
+            'pam_rdp_identity_matched',
+            'pam_rdp_trusted_identity_matched',
+        ):
+            terminal = getattr(request.user, 'terminal', None)
+
+            if not terminal or terminal.pk != session.terminal_id:
+                return Response(
+                    {'msg': 'Invalid session terminal'},
+                    status=403,
+                )
+
+            if session.protocol != 'rdp':
+                return Response(
+                    {'msg': 'Invalid RDP session protocol'},
+                    status=400,
+                )
+
+            if session.is_finished or not session.is_success:
+                return Response(
+                    {'msg': 'RDP session is not active'},
+                    status=400,
+                )
+
         reason = validated_data.pop('reason', None)
+
+        if event == 'pam_rdp_identity_matched':
+            from accounts.auto_rotation import validate_rdp_identity
+
+            if validate_rdp_identity(session, reason) is None:
+                return Response(
+                    {'msg': 'RDP account identity mismatch'},
+                    status=400,
+                )
+
+            # Do not persist raw identity payload in activity logs.
+            reason = None
+
+        if event == 'pam_rdp_trusted_identity_matched':
+            from accounts.auto_rotation import validate_rdp_identity
+            from accounts.rdp_binding import get_rdp_session_binding
+
+            if terminal.type not in ('koko', 'lion'):
+                return Response(
+                    {'msg': 'Invalid RDP terminal type'},
+                    status=403,
+                )
+
+            identity = validate_rdp_identity(session, reason)
+
+            if identity is None:
+                return Response(
+                    {'msg': 'RDP account identity mismatch'},
+                    status=400,
+                )
+
+            binding = get_rdp_session_binding(session)
+
+            if binding is None:
+                return Response(
+                    {'msg': 'RDP credential binding unavailable'},
+                    status=400,
+                )
+
+            # Audit only. Do not persist the raw identity payload.
+            reason = None
+
         reason = reasons_map.get(reason, reason)
         event_obj = event_class(session, reason, **validated_data)
         activity_log = event_obj.create_activity_log()
+
         return Response({'msg': 'ok', 'id': activity_log.id})
 
     def get_queryset(self):

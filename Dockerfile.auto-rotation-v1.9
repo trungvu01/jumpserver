@@ -1,0 +1,20 @@
+ARG BASE_IMAGE=pam/core:auto-rotation-v1.8.1
+FROM ${BASE_IMAGE}
+
+COPY apps/accounts/rotation_schedule.py \
+     /opt/jumpserver/apps/accounts/rotation_schedule.py
+
+COPY apps/accounts/auto_rotation.py \
+     /opt/jumpserver/apps/accounts/auto_rotation.py
+
+COPY apps/accounts/scheduled_rotation.py \
+     /opt/jumpserver/apps/accounts/scheduled_rotation.py
+
+COPY apps/accounts/tasks/scheduled_rotation.py \
+     /opt/jumpserver/apps/accounts/tasks/scheduled_rotation.py
+
+COPY apps/accounts/automations/change_secret/manager.py \
+     /opt/jumpserver/apps/accounts/automations/change_secret/manager.py
+
+COPY apps/accounts/automations/change_secret/host/windows/pam_auto_rotation.yml \
+     /opt/jumpserver/apps/accounts/automations/change_secret/host/windows/pam_auto_rotation.yml

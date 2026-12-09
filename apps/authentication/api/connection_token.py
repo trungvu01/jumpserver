@@ -1359,6 +1359,7 @@ class SuperConnectionTokenViewSet(ConnectionTokenViewSet):
             token, self.get_serializer,
             expire_now=request.data.get('expire_now', True),
             public_key=request.data.get('public_key', ''),
+            service_user=request.user,
         ))
 
     @action(methods=['POST'], detail=False, url_path='applet-option')

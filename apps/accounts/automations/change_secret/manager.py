@@ -1,5 +1,8 @@
 import os
 import time
+from pathlib import Path
+
+import yaml
 
 from django.conf import settings
 from django.utils.translation import gettext_lazy as _
@@ -27,7 +30,269 @@ class ChangeSecretManager(BaseChangeSecretPushManager):
     def method_type(cls):
         return AutomationTypes.change_secret
 
+    def get_inconclusive_probe(self, result):
+        probe = super().get_inconclusive_probe(result)
+
+        snapshot = self.execution.snapshot or {}
+        context = snapshot.get('pam_auto_rotation') or {}
+
+        # Keep existing behavior for Linux and normal automation.
+        if context.get('protocol') != 'rdp':
+            return probe
+
+        # An explicitly inconclusive result must never synchronize
+        # the candidate password during Windows automatic rotation.
+        if probe is not None:
+            return {
+                **probe,
+                'sync_candidate': False,
+            }
+
+        result = result or {}
+        tasks = result.get('ok')
+
+        if tasks is None:
+            tasks = result
+
+        for task in tasks.values():
+            if not isinstance(task, dict):
+                continue
+
+            data = task.get('res') or {}
+            facts = data.get('ansible_facts') or {}
+            marker = facts.get('jms_credential_probe') or {}
+
+            if (
+                marker.get('auth_status') == 'verified'
+                and marker.get('reason_code')
+                    == 'WINDOWS_LOCAL_VERIFY_SUCCESS'
+                and marker.get('change_succeeded') is True
+                and marker.get('sync_candidate') is True
+            ):
+                return None
+
+        # Host success alone does not prove that the new
+        # Windows password was independently verified.
+        return {
+            'auth_status': 'unknown',
+            'reason_code': 'WINDOWS_VERIFY_MARKER_MISSING',
+            'sync_candidate': False,
+        }
+
+    def windows_auto_rotation_requested(self):
+        snapshot = self.execution.snapshot or {}
+
+        return bool(
+            self.is_pam_auto_rotation
+            or snapshot.get('pam_auto_rotation')
+        )
+
+    def check_windows_auto_rotation(self, platform):
+        snapshot = self.execution.snapshot or {}
+        context = snapshot.get('pam_auto_rotation') or {}
+
+        if (
+            os.getenv(
+                'PAM_WINDOWS_AUTO_ROTATION_ENABLED', 'false'
+            ).lower() != 'true'
+            or not self.is_pam_auto_rotation
+            or context.get('protocol') != 'rdp'
+            or context.get('mode') != 'scheduled'
+            or context.get('execution_id') != str(self.execution.pk)
+            or snapshot.get('record_map')
+            or platform.type != 'windows'
+            or platform.automation.change_secret_method
+                != 'change_secret_local_windows'
+        ):
+            raise ValueError(
+                'Windows automatic rotation is not approved'
+            )
+
+    def get_runners_by_platform(self, platform, _assets, _index):
+        if (
+            platform.type == 'windows'
+            and self.windows_auto_rotation_requested()
+        ):
+            self.check_windows_auto_rotation(platform)
+
+        return super().get_runners_by_platform(
+            platform, _assets, _index
+        )
+
+    def generate_playbook(self, method, sub_playbook_dir):
+        playbook_path = super().generate_playbook(
+            method, sub_playbook_dir
+        )
+
+        if not playbook_path:
+            return None
+
+        windows_dir = (
+            Path(__file__).resolve().parent
+            / 'host' / 'windows'
+        )
+
+        is_windows = (
+            Path(method['dir']).resolve()
+            == windows_dir.resolve()
+        )
+
+        if not (
+            is_windows
+            and self.windows_auto_rotation_requested()
+        ):
+            return playbook_path
+
+        destination = Path(playbook_path)
+        source = destination.parent / 'pam_auto_rotation.yml'
+
+        if not source.is_file():
+            raise ValueError(
+                'Windows automatic rotation playbook missing'
+            )
+
+        plays = yaml.safe_load(source.read_text())
+
+        if not isinstance(plays, list) or not plays:
+            raise ValueError(
+                'Invalid Windows automatic rotation playbook'
+            )
+
+        for play in plays:
+            play['hosts'] = 'all'
+
+        destination.write_text(
+            yaml.safe_dump(plays, sort_keys=False)
+        )
+
+        return playbook_path
+
+    @staticmethod
+    def configure_windows_rotation_psrp(asset, h):
+        # Only direct Windows WinRM connections are supported
+        # by automatic rotation in this version.
+        asset_info = h.get('jms_asset') or {}
+
+        if (
+            asset_info.get('protocol') != 'winrm'
+            or h.get('ansible_connection') != 'winrm'
+        ):
+            raise ValueError(
+                'Windows automatic rotation requires WinRM'
+            )
+
+        if (
+            h.get('jms_gateway')
+            or h.get('ansible_ssh_common_args')
+            or asset_info.get('ansible_ssh_common_args')
+        ):
+            raise ValueError(
+                'Windows automatic rotation via gateway '
+                'is not supported'
+            )
+
+        if h.get('ansible_host') != asset.address:
+            raise ValueError(
+                'Windows automatic rotation requires '
+                'a direct asset connection'
+            )
+
+        try:
+            port = int(h.get('ansible_port'))
+        except (TypeError, ValueError):
+            raise ValueError(
+                'Invalid Windows WinRM port'
+            )
+
+        if not 1 <= port <= 65535:
+            raise ValueError(
+                'Invalid Windows WinRM port'
+            )
+
+        scheme = h.get('ansible_winrm_scheme')
+
+        if scheme not in ('http', 'https'):
+            raise ValueError(
+                'Invalid Windows WinRM transport'
+            )
+
+        # Do not inherit untested PSRP-specific overrides.
+        if any(
+            key.startswith('ansible_psrp_')
+            for key in h
+        ):
+            raise ValueError(
+                'Custom PSRP overrides are not supported '
+                'for automatic rotation'
+            )
+
+        h.update({
+            'ansible_connection': 'psrp',
+            'ansible_shell_type': 'powershell',
+            'ansible_port': port,
+            'ansible_psrp_protocol': scheme,
+            'ansible_psrp_auth': 'ntlm',
+            'ansible_psrp_message_encryption': 'always',
+            'ansible_psrp_reconnection_retries': 0,
+            'ansible_psrp_cert_validation': 'validate',
+        })
+
+        # Remove settings specific to the WinRM plugin.
+        for key in list(h):
+            if key.startswith('ansible_winrm_'):
+                h.pop(key)
+
+        return h
+
     def gen_account_inventory(self, account, asset, h, path_dir):
+        windows_rotation = (
+            asset.platform.type == 'windows'
+            and self.windows_auto_rotation_requested()
+        )
+
+        if windows_rotation:
+            self.check_windows_auto_rotation(asset.platform)
+
+            if (
+                account.secret_type != 'password'
+                or not account.has_secret
+                or not account.is_active
+                or not account.secret_reset
+            ):
+                raise ValueError(
+                    'Windows account is not eligible for rotation'
+                )
+
+            from accounts.scheduled_rotation import (
+                eligible_scheduled_account,
+            )
+
+            rotation_context = (
+                (self.execution.snapshot or {}).get(
+                    'pam_auto_rotation'
+                ) or {}
+            )
+
+            eligible = eligible_scheduled_account(
+                account.pk,
+                asset.pk,
+                account.org_id,
+                rotation_context,
+            )
+
+            if (
+                not eligible
+                or rotation_context.get('execution_id')
+                    != str(self.execution.pk)
+            ):
+                raise ValueError(
+                    'Windows scheduled rotation authorization failed'
+                )
+
+            username = eligible.username
+
+            h = self.configure_windows_rotation_psrp(asset, h)
+
         record = self.get_or_create_record(asset, account, h['name'])
         new_secret, private_key_path = self.handle_ssh_secret(account.secret_type, record.new_secret, path_dir)
         h = self.gen_inventory(h, account, new_secret, private_key_path, asset, path_dir)
@@ -45,6 +310,26 @@ class ChangeSecretManager(BaseChangeSecretPushManager):
             h['account']['old_secret'] = escape_jinja2_syntax(
                 record.old_secret
             )
+        origin = record.execution.snapshot if record.execution else {}
+
+        if (origin or {}).get('pam_auto_rotation'):
+            h['pam_auto_rotation'] = True
+
+        if windows_rotation:
+            if not record.old_secret:
+                raise ValueError(
+                    'Current Windows password is required'
+                )
+
+            h['account']['old_secret'] = escape_jinja2_syntax(
+                record.old_secret
+            )
+
+            h['pam_windows_rotation_mode'] = 'scheduled'
+            h['pam_windows_target_username'] = username
+
+            h['pam_windows_rotation_approved'] = True
+
         return h, record
 
     def get_or_create_record(self, asset, account, name):
@@ -57,6 +342,29 @@ class ChangeSecretManager(BaseChangeSecretPushManager):
                 raise ValueError(_(
                     'Change secret record not found: %(record_id)s'
                 ) % {'record_id': record_id})
+            origin = record.execution.snapshot if record.execution else {}
+
+            if (origin or {}).get('pam_auto_rotation'):
+                account.refresh_from_db()
+
+                if (
+                    record.status not in ('unverified', 'failed')
+                    or not record.date_finished
+                    or not record.execution.date_finished
+                    or record.account_id != account.id
+                    or record.asset_id != asset.id
+                    or account.asset_id != asset.id
+                    or account.version != record.account_version
+                    or account.secret != record.old_secret
+                    or not account.is_active
+                    or not account.secret_reset
+                    or account.secret_type != 'password'
+                    or account.asset.platform.type != 'linux'
+                ):
+                    raise ValueError(
+                        "Automatic rotation retry safety check failed"
+                    )
+
             record.status = ChangeSecretRecordStatusChoice.pending.value
             record.error = ''
             record.date_finished = None

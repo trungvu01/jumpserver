@@ -8,3 +8,4 @@ from .personal import *  # noqa
 from .credential import *  # noqa
 from .application_audit import *  # noqa
 from .application_command import *  # noqa
+from .auto_rotation_schedule import AccountAutoRotationSchedule

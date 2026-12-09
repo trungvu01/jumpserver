@@ -22,6 +22,13 @@
           {{ account.username in
              (user_info.ansible_facts.getent_passwd | default({})) }}
 
+    - name: Refuse automatic rotation for a missing account
+      ansible.builtin.fail:
+        msg: "Automatic rotation requires an existing account"
+      when:
+        - pam_auto_rotation | default(false) | bool
+        - not user_exists
+
     - name: "Add {{ account.username }} user"
       ansible.builtin.user:
         name: "{{ account.username }}"
@@ -33,7 +40,9 @@
         append: "{{ true if params.groups | length > 0 else false }}"
         expires: -1
         state: present
-      when: not user_exists
+      when:
+        - not user_exists
+        - not (pam_auto_rotation | default(false) | bool)
 
     - name: "Set {{ account.username }} sudo setting"
       ansible.builtin.lineinfile:
@@ -43,6 +52,7 @@
         line: "{{ account.username + ' ALL=(ALL) NOPASSWD: ' + params.sudo }}"
         validate: visudo -cf %s
       when:
+        - not (pam_auto_rotation | default(false) | bool)
         - not user_exists or params.modify_sudo
         - params.sudo
 
@@ -53,6 +63,7 @@
         update_password: always
       ignore_errors: true
       register: change_secret_result
+      no_log: "{{ pam_auto_rotation | default(false) | bool }}"
       when: account.secret_type == "password"
 
     - name: "Refresh passwd data for {{ account.username }}"

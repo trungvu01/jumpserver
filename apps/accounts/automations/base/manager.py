@@ -162,6 +162,14 @@ class BaseChangeSecretPushManager(AccountBasePlaybookManager):
         self.name_record_mapper = {}  # 做个映射，方便后面处理
         self.inventory_account_mapper = {}
         self.account_locks = {}
+
+        from accounts.auto_rotation import is_auto_rotation_snapshot
+
+        self.is_pam_auto_rotation = (
+            self.method_type() == AutomationTypes.change_secret
+            and is_auto_rotation_snapshot(self.execution.snapshot)
+        )
+
         self.found_account_ids = set()
         self._accounts_by_asset_id = None
         self._target_account_ids_by_asset_id = None
@@ -249,7 +257,10 @@ class BaseChangeSecretPushManager(AccountBasePlaybookManager):
             accounts = accounts.filter(secret_reset=True)
         if self.secret_type:
             accounts = accounts.filter(secret_type=self.secret_type)
-        if settings.CHANGE_AUTH_PLAN_SECURE_MODE_ENABLED:
+        if (
+            settings.CHANGE_AUTH_PLAN_SECURE_MODE_ENABLED
+            and not self.is_pam_auto_rotation
+        ):
             accounts = accounts.filter(privileged=False).exclude(
                 username__in=['root', 'administrator']
             )
@@ -285,7 +296,10 @@ class BaseChangeSecretPushManager(AccountBasePlaybookManager):
         accounts = self._accounts_by_asset_id.get(
             str(asset.id), []
         )
-        if settings.CHANGE_AUTH_PLAN_SECURE_MODE_ENABLED:
+        if (
+            settings.CHANGE_AUTH_PLAN_SECURE_MODE_ENABLED
+            and not self.is_pam_auto_rotation
+        ):
             accounts = [
                 account for account in accounts
                 if account.username != privilege_account.username
@@ -386,7 +400,40 @@ class BaseChangeSecretPushManager(AccountBasePlaybookManager):
                     inventory_hosts.append(h)
                     continue
 
+                auto_rotation = self.execution.snapshot.get('pam_auto_rotation')
+
+                if auto_rotation:
+                    from accounts.auto_rotation import eligible_account
+
+                    if auto_rotation.get('mode') == 'scheduled':
+                        if (
+                            auto_rotation.get('execution_id')
+                            != str(self.execution.id)
+                        ):
+                            self.release_account_lock(account.id)
+                            h['error'] = _('Scheduled rotation execution mismatch')
+                            inventory_hosts.append(h)
+                            continue
+
+                    current_account = eligible_account(
+                        account.id,
+                        asset.id,
+                        self.execution.org_id,
+                        auto_rotation,
+                    )
+
+                    if not current_account:
+                        self.release_account_lock(account.id)
+                        h['error'] = _('Automatic password rotation skipped')
+                        inventory_hosts.append(h)
+                        continue
+
+                    account = current_account
+
                 h, record = self.gen_account_inventory(account, asset, h, path_dir)
+
+                if auto_rotation:
+                    h['pam_auto_rotation'] = True
                 h['check_conn_after_change'] = record.execution.snapshot.get('check_conn_after_change', True)
                 account_secret_task_status.set_status(
                     account.id,

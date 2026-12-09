@@ -75,6 +75,37 @@ class AssetConnectSuccess(SessionLifecycleEventBase):
         return None
 
 
+class PamRdpLogonConfirmed(SessionLifecycleEventBase):
+    name = "pam_rdp_logon_confirmed"
+    i18n_text = gettext_noop("RDP logon confirmed for asset %s")
+
+    def detail(self):
+        return i18n_fmt(
+            self.i18n_text,
+            self.session.asset,
+        )
+
+
+class PamRdpIdentityMatched(SessionLifecycleEventBase):
+    name = "pam_rdp_identity_matched"
+    i18n_text = gettext_noop(
+        "RDP logon username matched PAM account"
+    )
+
+    def detail(self):
+        return self.i18n_text
+
+
+class PamRdpTrustedIdentityMatched(SessionLifecycleEventBase):
+    name = "pam_rdp_trusted_identity_matched"
+    i18n_text = gettext_noop(
+        "RDP trusted identity matched credential binding"
+    )
+
+    def detail(self):
+        return self.i18n_text
+
+
 class AssetConnectFinished(SessionLifecycleEventBase):
     name = "asset_connect_finished"
     i18n_text = gettext_noop("Connect to asset %s finished: %s")
@@ -203,6 +234,9 @@ reasons_map = {
 
 lifecycle_events_map = {
     AssetConnectSuccess.name: AssetConnectSuccess,
+    PamRdpLogonConfirmed.name: PamRdpLogonConfirmed,
+    PamRdpIdentityMatched.name: PamRdpIdentityMatched,
+    PamRdpTrustedIdentityMatched.name: PamRdpTrustedIdentityMatched,
     AssetConnectFinished.name: AssetConnectFinished,
     UserCreateShareLink.name: UserCreateShareLink,
     UserJoinSession.name: UserJoinSession,

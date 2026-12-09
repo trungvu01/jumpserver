@@ -1,0 +1,205 @@
+- hosts: demo
+  gather_facts: false
+
+  tasks:
+    - name: Validate Windows rotation request
+      ansible.builtin.assert:
+        that:
+          - not ansible_check_mode
+          - pam_windows_rotation_approved | default(false) | bool
+          - pam_windows_rotation_mode | default('') == 'scheduled'
+          - pam_windows_target_username is defined
+          - pam_windows_target_username | length > 0
+          - account.secret_type == "password"
+          - account.old_secret is defined
+          - account.secret is defined
+          - account.old_secret != account.secret
+        fail_msg: "Invalid Windows rotation request"
+      no_log: true
+
+    - name: Change and verify Windows local password
+      ansible.windows.win_powershell:
+        error_action: stop
+
+        parameters:
+          Username: "{{ account.username }}"
+          ExpectedUsername: "{{ pam_windows_target_username }}"
+
+        sensitive_parameters:
+          - name: OldPassword
+            value: "{{ account.old_secret }}"
+          - name: NewPassword
+            value: "{{ account.secret }}"
+
+        script: |
+          param(
+              [string]$Username,
+              [string]$ExpectedUsername,
+              [SecureString]$OldPassword,
+              [SecureString]$NewPassword
+          )
+
+          $ErrorActionPreference = 'Stop'
+          $Ansible.Changed = $false
+
+          # Scheduled rotation targets the local account
+          # on the directly configured PSRP asset.
+          if ([string]::IsNullOrWhiteSpace($ExpectedUsername) -or
+              -not [string]::Equals(
+                  $ExpectedUsername,
+                  $Username,
+                  [StringComparison]::OrdinalIgnoreCase
+              )) {
+              throw "Scheduled rotation username mismatch"
+          }
+
+          # Only operate on an existing local account.
+          $user = Get-LocalUser |
+              Where-Object { $_.Name -eq $Username }
+
+          if (@($user).Count -ne 1 -or -not $user.Enabled) {
+              throw "Local account unavailable"
+          }
+
+          if ([string]$user.PrincipalSource -ne 'Local') {
+              throw "Non-local Windows account is not supported"
+          }
+
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+
+          public static class PamWindowsPassword {
+              [DllImport("Netapi32.dll",
+                  CharSet = CharSet.Unicode)]
+              public static extern uint NetUserChangePassword(
+                  string domainname,
+                  string username,
+                  IntPtr oldpassword,
+                  IntPtr newpassword
+              );
+
+              [DllImport("advapi32.dll",
+                  CharSet = CharSet.Unicode,
+                  SetLastError = true)]
+              public static extern bool LogonUserW(
+                  string username,
+                  string domain,
+                  IntPtr password,
+                  int logonType,
+                  int logonProvider,
+                  out IntPtr token
+              );
+
+              [DllImport("kernel32.dll")]
+              public static extern bool CloseHandle(
+                  IntPtr handle
+              );
+          }
+          '@
+
+          $oldPtr = [IntPtr]::Zero
+          $newPtr = [IntPtr]::Zero
+          $token = [IntPtr]::Zero
+
+          try {
+              $oldPtr = [Runtime.InteropServices.Marshal]::
+                  SecureStringToGlobalAllocUnicode($OldPassword)
+
+              $newPtr = [Runtime.InteropServices.Marshal]::
+                  SecureStringToGlobalAllocUnicode($NewPassword)
+
+              # Confirm verification is available before changing.
+              $preflight = [PamWindowsPassword]::LogonUserW(
+                  $Username, ".", $oldPtr,
+                  2, 0, [ref]$token
+              )
+
+              if (-not $preflight) {
+                  throw "Credential verification preflight failed"
+              }
+
+              [void][PamWindowsPassword]::CloseHandle($token)
+              $token = [IntPtr]::Zero
+
+              # Change password without modifying account properties.
+              $code = [PamWindowsPassword]::NetUserChangePassword(
+                  $env:COMPUTERNAME,
+                  $Username,
+                  $oldPtr,
+                  $newPtr
+              )
+
+              if ($code -ne 0) {
+                  throw "Windows password change failed: $code"
+              }
+
+              $Ansible.Changed = $true
+
+              # Verify without opening another RDP desktop.
+              $verified = $false
+
+              try {
+                  $verified = [PamWindowsPassword]::LogonUserW(
+                      $Username, ".", $newPtr,
+                      2, 0, [ref]$token
+                  )
+              }
+              catch {
+                  $verified = $false
+              }
+
+              $Ansible.Result = @{
+                  change_succeeded = $true
+                  verified = $verified
+              }
+          }
+          finally {
+              if ($token -ne [IntPtr]::Zero) {
+                  [void][PamWindowsPassword]::CloseHandle($token)
+              }
+
+              if ($oldPtr -ne [IntPtr]::Zero) {
+                  [Runtime.InteropServices.Marshal]::
+                      ZeroFreeGlobalAllocUnicode($oldPtr)
+              }
+
+              if ($newPtr -ne [IntPtr]::Zero) {
+                  [Runtime.InteropServices.Marshal]::
+                      ZeroFreeGlobalAllocUnicode($newPtr)
+              }
+          }
+
+      register: pam_windows_rotation_result
+      no_log: true
+
+    - name: Validate Windows rotation result
+      ansible.builtin.assert:
+        that:
+          - pam_windows_rotation_result.result is defined
+          - pam_windows_rotation_result.result.change_succeeded | default(false) | bool
+          - pam_windows_rotation_result.result.verified is defined
+        fail_msg: "Windows rotation result is incomplete"
+      no_log: true
+
+    - name: Publish verified Windows rotation result
+      ansible.builtin.set_fact:
+        jms_credential_probe:
+          auth_status: verified
+          reason_code: WINDOWS_LOCAL_VERIFY_SUCCESS
+          change_succeeded: true
+          sync_candidate: true
+      when:
+        - pam_windows_rotation_result.result.change_succeeded | default(false) | bool
+        - pam_windows_rotation_result.result.verified | default(false) | bool
+
+    - name: Mark Windows verification as inconclusive
+      ansible.builtin.set_fact:
+        jms_credential_probe:
+          auth_status: unknown
+          reason_code: WINDOWS_LOCAL_VERIFY_FAILED
+          change_succeeded: true
+          sync_candidate: false
+      when:
+        - pam_windows_rotation_result.result.change_succeeded | default(false)
+        - not (pam_windows_rotation_result.result.verified | default(false))
